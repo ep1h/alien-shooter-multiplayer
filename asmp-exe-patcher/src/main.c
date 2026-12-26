@@ -60,6 +60,7 @@ int main(int argc, char* argv[])
                 "Error: validation failed. Byte at offset 0x%lx in file %s is "
                 "different than expected.\n",
                 ftell(file), argv[1]);
+            fclose(file);
             return -5;
         }
     }
@@ -78,6 +79,7 @@ int main(int argc, char* argv[])
         (int)backup_file_name_size - 1)
     {
         fclose(file);
+        free(backup_file_name);
         return -7;
     }
 

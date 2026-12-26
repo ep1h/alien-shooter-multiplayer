@@ -4,6 +4,7 @@
  *
  */
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include "server.h"
 #include "multiplayer_protocol.h"
@@ -11,14 +12,13 @@
 #include "utils/time/time.h"
 #include "epnet.h"
 #include "epnet_server.h"
-#include <stdio.h> // TODO: Remove.
 
 typedef struct Player
 {
     MpPlayer player;
-    bool is_connected;
-    unsigned long user_sync_updatd_time_ms;
-    unsigned long actor_sync_updated_time_ms;
+    bool is_connected; /* Top-level handshake completed */
+    bool has_user;     /* At least one user sync received */
+    bool has_actor;    /* At least one actor sync received */
 } Player;
 
 typedef struct MpServer
@@ -34,14 +34,47 @@ typedef struct MpServer
 
 
 /**
- * @brief process connection request packet.
+ * @brief Sends a packet to every connected player except \p except_id.
+ *
+ * @param server    A pointer to server instance.
+ * @param except_id Id of the player to skip.
+ * @param type      Packet type.
+ * @param data      Packet payload.
+ * @param len       Payload length in bytes.
+ */
+static void send_to_others_(MpServer* server, uint8_t except_id, uint8_t type,
+                            const void* data, int len);
+
+/**
+ * @brief Processes connection request packet.
  *
  * @param server A pointer to server instance.
  * @param sender Sender client id.
- * @param packet A pointer to connection request packet.
+ * @param packet A pointer to a validated connection request packet.
  */
-static void process_connection_request_(MpServer* server, uint8_t sender,
-                                        MpCPacketConnectionRequest* packet);
+static void process_connection_request_(
+    MpServer* server, uint8_t sender, const MpCPacketConnectionRequest* packet);
+
+/**
+ * @brief Releases a player slot and notifies other players if the player had
+ *        completed the handshake.
+ *
+ * @param server A pointer to server instance.
+ * @param id     Id of the player who left.
+ */
+static void process_client_leave_(MpServer* server, uint8_t id);
+
+/**
+ * @brief Validates and dispatches a single application packet.
+ *
+ * @param server A pointer to server instance.
+ * @param sender Sender client id.
+ * @param type   Packet type.
+ * @param data   Packet payload.
+ * @param len    Payload length in bytes.
+ */
+static void process_packet_(MpServer* server, uint8_t sender, uint8_t type,
+                            const void* data, int len);
 
 /**
  * @brief Process events received since last tick.
@@ -50,12 +83,12 @@ static void process_connection_request_(MpServer* server, uint8_t sender,
  */
 static void process_received_packets_(MpServer* server);
 
-
 /**
  * @brief Builds and sends users sync packets to all connected clients.
  *
- * @param server A pointer to server instance.
  * Each client will receive user data about other connected clients.
+ *
+ * @param server A pointer to server instance.
  */
 static void send_users_sync_(MpServer* server);
 
@@ -63,24 +96,113 @@ static void send_users_sync_(MpServer* server);
  * @brief Builds and sends actors sync packets to all connected clients.
  *
  * Each client will receive information about other connected clients.
+ *
+ * @param server A pointer to server instance.
  */
 static void send_actors_sync_(MpServer* server);
 
 
-static void process_connection_request_(MpServer* server, uint8_t sender,
-                                        MpCPacketConnectionRequest* packet)
+static void send_to_others_(MpServer* server, uint8_t except_id, uint8_t type,
+                            const void* data, int len)
 {
-    printf("Connection request from %d\n", sender);
-    /* Store player name */
-    strncpy_s(server->players[sender].player.mp_user.name, MP_MAX_NAME_LEN + 1,
-              packet->name, MP_MAX_NAME_LEN);
-    /* Mark as connected */
-    server->players[sender].is_connected = true;
-    /* Send connection response */
+    for (uint8_t i = 0; i < server->server_configuration.max_clients; i++)
+    {
+        if (i != except_id && server->players[i].is_connected)
+        {
+            epnet_server_send(server->ns, i, type, data, len);
+        }
+    }
+}
+
+static void process_connection_request_(
+    MpServer* server, uint8_t sender, const MpCPacketConnectionRequest* packet)
+{
+    Player* player = &server->players[sender];
+    /* The client retransmits its request until a response arrives, so repeated
+       requests are expected and must not reset an established session. */
+    if (!player->is_connected)
+    {
+        printf("Client %u connected as '%.*s'\n", sender, packet->name_len,
+               packet->name);
+        mem_set(player, 0, sizeof(*player));
+        mem_copy(player->player.mp_user.name, packet->name, packet->name_len);
+        player->is_connected = true;
+    }
     MpSPacketConnectionResponse response;
     response.server_configuration = server->server_configuration;
     epnet_server_send(server->ns, sender, MPT_S_CONNECTION_RESPONSE, &response,
                       sizeof(response));
+}
+
+static void process_client_leave_(MpServer* server, uint8_t id)
+{
+    if (id >= server->server_configuration.max_clients)
+    {
+        return;
+    }
+    bool was_connected = server->players[id].is_connected;
+    mem_set(&server->players[id], 0, sizeof(server->players[id]));
+    if (was_connected)
+    {
+        MpSPacketPlayerLeft packet;
+        packet.player_id = id;
+        send_to_others_(server, id, MPT_S_PLAYER_LEFT, &packet, sizeof(packet));
+    }
+}
+
+static void process_packet_(MpServer* server, uint8_t sender, uint8_t type,
+                            const void* data, int len)
+{
+    if (sender >= server->server_configuration.max_clients)
+    {
+        return;
+    }
+    if (!mp_packet_is_valid(type, data, len))
+    {
+        printf("Dropped malformed packet (type 0x%02X, %d bytes) from %u\n",
+               type, len, sender);
+        return;
+    }
+    if (type == MPT_C_CONNECTION_REQUEST)
+    {
+        process_connection_request_(server, sender, data);
+        return;
+    }
+
+    Player* player = &server->players[sender];
+    if (!player->is_connected)
+    {
+        return;
+    }
+    switch (type)
+    {
+    case MPT_C_USER_SYNC:
+    {
+        player->player.mp_user = ((const MpCPacketUserSync*)data)->mp_user;
+        player->has_user = true;
+        break;
+    }
+    case MPT_C_ACTOR_SYNC:
+    {
+        player->player.mp_actor = ((const MpCPacketActorSync*)data)->mp_actor;
+        player->has_actor = true;
+        break;
+    }
+    case MPT_C_SHOOT:
+    {
+        const MpCPacketShoot* shoot = data;
+        MpSPacketShoot packet;
+        packet.player_id = sender;
+        packet.x = shoot->x;
+        packet.y = shoot->y;
+        send_to_others_(server, sender, MPT_S_SHOOT, &packet, sizeof(packet));
+        break;
+    }
+    default:
+    {
+        break;
+    }
+    }
 }
 
 static void process_received_packets_(MpServer* server)
@@ -92,69 +214,19 @@ static void process_received_packets_(MpServer* server)
         {
         case EPNET_SRV_EVENT_CLIENT_JOIN:
         {
-            printf("Client %d joined (low-level)\n", ev.client_id);
+            printf("Client %u joined\n", ev.client_id);
             break;
         }
         case EPNET_SRV_EVENT_CLIENT_LEAVE:
         {
-            printf("Client %d left\n", ev.client_id);
-            if (ev.client_id < server->server_configuration.max_clients)
-            {
-                server->players[ev.client_id].is_connected = false;
-            }
+            printf("Client %u left\n", ev.client_id);
+            process_client_leave_(server, ev.client_id);
             break;
         }
         case EPNET_SRV_EVENT_PACKET:
         {
-            uint8_t sender = ev.client_id;
-            switch (ev.data.packet.pkt_type)
-            {
-            case MPT_C_CONNECTION_REQUEST:
-            {
-                process_connection_request_(
-                    server, sender,
-                    (MpCPacketConnectionRequest*)ev.data.packet.data);
-                break;
-            }
-            case MPT_C_USER_SYNC:
-            {
-                server->players[sender].player.mp_user =
-                    ((MpCPacketUserSync*)ev.data.packet.data)->mp_user;
-                server->players[sender].user_sync_updatd_time_ms =
-                    server->tick_time_ms;
-                break;
-            }
-            case MPT_C_ACTOR_SYNC:
-            {
-                server->players[sender].player.mp_actor =
-                    ((MpCPacketActorSync*)ev.data.packet.data)->mp_actor;
-                server->players[sender].actor_sync_updated_time_ms =
-                    server->tick_time_ms;
-                break;
-            }
-            case MPT_C_SHOOT:
-            {
-                /* Build and send shoot packet to all other clients */
-                MpSPacketShoot msps;
-                msps.player_id = sender;
-                msps.x = ((MpCPacketShoot*)ev.data.packet.data)->x;
-                msps.y = ((MpCPacketShoot*)ev.data.packet.data)->y;
-                for (uint8_t i = 0;
-                     i < server->server_configuration.max_clients; i++)
-                {
-                    if (i != sender && server->players[i].is_connected)
-                    {
-                        epnet_server_send(server->ns, i, MPT_S_SHOOT, &msps,
-                                          sizeof(msps));
-                    }
-                }
-                break;
-            }
-            default:
-            {
-                break;
-            }
-            }
+            process_packet_(server, ev.client_id, ev.data.packet.pkt_type,
+                            ev.data.packet.data, ev.data.packet.len);
             break;
         }
         case EPNET_SRV_EVENT_RELIABLE:
@@ -167,104 +239,78 @@ static void process_received_packets_(MpServer* server)
 
 static void send_users_sync_(MpServer* server)
 {
-    uint8_t buf[1024]; // TODO: Use precalculated size.
-    MpSPacketUsersSync* packet = (MpSPacketUsersSync*)buf;
+    union {
+        MpSPacketUsersSync packet;
+        uint8_t raw[sizeof(MpSPacketUsersSync) +
+                    sizeof(MpSPacketUsersSyncItem) * MP_MAX_PLAYERS];
+    } buf;
+    MpSPacketUsersSync* packet = &buf.packet;
 
     for (uint8_t destination = 0;
          destination < server->server_configuration.max_clients; destination++)
     {
-        /* Build actors info sync packet only for connected players */
         if (!server->players[destination].is_connected)
         {
             continue;
         }
-
-        /* Reset num_items for the player */
         packet->num_items = 0;
-
-        /* Build actors sync packet for player with 'destination' id */
         for (uint8_t i = 0; i < server->server_configuration.max_clients; i++)
         {
-            /* Ignore disconnected players */
-            if (!server->players[i].is_connected)
+            const Player* player = &server->players[i];
+            if (i == destination || !player->is_connected || !player->has_user)
             {
                 continue;
             }
-            /* Ignore player who will receive this packet */
-            if (i == destination)
-            {
-                continue;
-            }
-            /* Ignore players who did not send user sync yet */
-            if (server->players[i].user_sync_updatd_time_ms == 0)
-            {
-                continue;
-            }
-
-            /* Add player's actor info to packet */
             packet->items[packet->num_items].id = i;
-            packet->items[packet->num_items].mp_user =
-                server->players[i].player.mp_user;
+            packet->items[packet->num_items].mp_user = player->player.mp_user;
             packet->num_items++;
         }
-        /* Send the packet */
-        epnet_server_send(
-            server->ns, destination, MPT_S_USERS_SYNC, packet,
-            sizeof(*packet) + sizeof(packet->items[0]) * packet->num_items);
+        epnet_server_send(server->ns, destination, MPT_S_USERS_SYNC, packet,
+                          sizeof(*packet) +
+                              sizeof(packet->items[0]) * packet->num_items);
     }
 }
 
 static void send_actors_sync_(MpServer* server)
 {
-    uint8_t buf[1024]; // TODO: Use precalculated size.
-    MpSPacketActorsSync* packet = (MpSPacketActorsSync*)buf;
+    union {
+        MpSPacketActorsSync packet;
+        uint8_t raw[sizeof(MpSPacketActorsSync) +
+                    sizeof(MpSPacketActorSyncItem) * MP_MAX_PLAYERS];
+    } buf;
+    MpSPacketActorsSync* packet = &buf.packet;
 
     for (uint8_t destination = 0;
          destination < server->server_configuration.max_clients; destination++)
     {
-        /* Build actors info sync packet only for connected players */
         if (!server->players[destination].is_connected)
         {
             continue;
         }
-
-        /* Reset num_items for the player */
         packet->num_items = 0;
-
-        /* Build actors sync packet for player with 'destination' id */
         for (uint8_t i = 0; i < server->server_configuration.max_clients; i++)
         {
-            /* Ignore disconnected players */
-            if (!server->players[i].is_connected)
+            const Player* player = &server->players[i];
+            if (i == destination || !player->is_connected || !player->has_actor)
             {
                 continue;
             }
-            /* Ignore player who will receive this packet */
-            if (i == destination)
-            {
-                continue;
-            }
-            /* Ignore players who did not send actor sync yet */
-            if (server->players[i].actor_sync_updated_time_ms == 0)
-            {
-                continue;
-            }
-
-            /* Add player's actor info to packet */
             packet->items[packet->num_items].id = i;
-            packet->items[packet->num_items].mp_actor =
-                server->players[i].player.mp_actor;
+            packet->items[packet->num_items].mp_actor = player->player.mp_actor;
             packet->num_items++;
         }
-        /* Send the packet */
-        epnet_server_send(
-            server->ns, destination, MPT_S_ACTORS_SYNC, packet,
-            sizeof(*packet) + sizeof(packet->items[0]) * packet->num_items);
+        epnet_server_send(server->ns, destination, MPT_S_ACTORS_SYNC, packet,
+                          sizeof(*packet) +
+                              sizeof(packet->items[0]) * packet->num_items);
     }
 }
 
 MpServer* mp_server_create(unsigned short port, int max_clients)
 {
+    if (max_clients < 1 || max_clients > MP_MAX_PLAYERS)
+    {
+        return 0;
+    }
     MpServer* server = mem_alloc(sizeof(*server));
     if (server)
     {

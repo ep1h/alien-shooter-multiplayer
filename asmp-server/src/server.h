@@ -12,9 +12,9 @@ typedef struct MpServer MpServer;
  * @brief Creates top-level server instance.
  *
  * @param port        Server port.
- * @param max_clients Maximum number of clients.
+ * @param max_clients Maximum number of clients (1..MP_MAX_PLAYERS).
  *
- * @return MpServer* Pointer to created server instance.
+ * @return MpServer* Pointer to created server instance, or NULL on failure.
  */
 MpServer* mp_server_create(unsigned short port, int max_clients);
 
@@ -26,7 +26,7 @@ MpServer* mp_server_create(unsigned short port, int max_clients);
 void mp_server_destroy(MpServer* server);
 
 /**
- * @brief Processes server's internal state. Switches between states.
+ * @brief Processes network events and sends periodic sync packets.
  *
  * @param server A pointer to server instance.
  */

@@ -5,6 +5,7 @@
  */
 #include <string.h>
 #include <stdlib.h>
+#include <windows.h>
 #include "multiplayer.h"
 #include "client/client.h"
 #include "utils/mem/mem.h"
@@ -27,6 +28,18 @@
 #define HEALTHBAR_HEALTH_COLOR_ARGB     0xFFD33104
 
 #define NICKNAME_X_OFFSET (-HEALTHBAR_WIDTH / 2)
+
+#define PLAYER_MAX_HEALTH 110 // TODO: Should be received from server.
+
+/* A remote player is removed if the server stops syncing its actor for this
+   long. Covers a lost MPT_S_PLAYER_LEFT and stale syncs reordered after it. */
+#define REMOTE_PLAYER_TIMEOUT_MS 3000
+
+/* Number of bytes overwritten by trampoline hooks */
+#define LOAD_MENU_HOOK_SIZE        8
+#define SET_ARMED_WEAPON_HOOK_SIZE 5
+#define SET_ANIM_HOOK_SIZE         8
+#define END_SCENE_VMT_INDEX        35
 
 typedef enum MultiplayerState
 {
@@ -81,8 +94,27 @@ typedef struct RemotePlayer
     EntText* nickname_entity;
     bool is_user_info_changed;
     bool is_actor_info_changed;
-    Vid vid;
+    DWORD actor_info_updated_ms;
 } RemotePlayer;
+
+/**
+ * @brief Addresses required to call original functions and to remove hooks.
+ *        A NULL member means that the corresponding hook is not installed.
+ *
+ * VMT hooks call the original functions by their fixed addresses, because a
+ * hook may fire before eh_set_vmt_hook() returns the original address.
+ */
+typedef struct Hooks
+{
+    void* Game__wnd_proc_orig;
+    void* Game__tick_orig;
+    void* EntPlayer__action_orig;
+    void** IDirect3DDevice8__end_scene_slot;
+    void* IDirect3DDevice8__end_scene_orig;
+    load_menu_t Game__load_menu_trampoline;
+    EntPlayer__set_armed_weapon_t EntPlayer__set_armed_weapon_trampoline;
+    Entity__set_anim_t Entity__set_anim_trampoline;
+} Hooks;
 
 typedef struct Multiplayer
 {
@@ -90,14 +122,16 @@ typedef struct Multiplayer
     StateConnectedSubstate state_connected_substate;
     MpClient* mp_client;
     RemotePlayer* remote_players;
-    load_menu_t Game__load_menu_trampoline;
-    EntPlayer__set_armed_weapon_t EntPlayer__set_armed_weapon_trampoline;
-    Entity__set_anim_t Entity__set_anim_trampoline;
-    void* IDirect3DDevice8__end_scene_orig;
+    int remote_players_number;
+    Hooks hooks;
 } Multiplayer;
 
 
 static Multiplayer* mp_ = 0;
+
+/* Accessed from both the DLL thread and the game thread */
+static volatile LONG pending_commands_ = 0;
+static volatile LONG is_running_ = 0;
 
 
 /**
@@ -210,12 +244,85 @@ static void on_actor_info_updated(MpClient* client, int id, MpActor* actor);
 static void on_actor_shoot(MpClient* client, int id, float x, float y);
 
 /**
- * @brief Sets all necessary hooks.
+ * @brief Calls each time when server reports that a remote player has left.
+ *
+ * @param client Pointer to MpClient object.
+ * @param id     Id of remote player.
+ */
+static void on_player_left(MpClient* client, int id);
+
+/**
+ * @brief Sets all necessary hooks. On failure, hooks that have already been
+ *        set are removed.
  *
  * @return true If all hooks were set successfully.
  * @return false If at least one hook was not set successfully.
  */
 static bool set_hooks_(void);
+
+/**
+ * @brief Removes all installed hooks.
+ */
+static void unset_hooks_(void);
+
+/**
+ * @brief Destroys multiplayer instance. Must be called from the game thread.
+ */
+static void destroy_(void);
+
+/**
+ * @brief Checks whether a multiplayer match is in progress.
+ */
+static bool is_playing_(void);
+
+/**
+ * @brief Returns remote player by id.
+ *
+ * @return RemotePlayer* Pointer to remote player, or NULL if there is no
+ *         active session or \p id is out of range.
+ */
+static RemotePlayer* get_remote_player_(int id);
+
+/**
+ * @brief Returns remote player that owns \p entity.
+ *
+ * @return RemotePlayer* Pointer to remote player, or NULL if not found.
+ */
+static RemotePlayer* find_remote_player_by_entity_(const void* entity);
+
+/**
+ * @brief Removes remote player's entities from the game world and resets the
+ *        remote player slot.
+ *
+ * @param rp Pointer to remote player.
+ */
+static void remove_remote_player_(RemotePlayer* rp);
+
+/**
+ * @brief Returns the vid used to create the entity of a remote player slot.
+ *
+ * @param id Remote player id.
+ *
+ * @return Pointer to vid on success, NULL on failure.
+ */
+static Vid* get_remote_player_vid_(int id);
+
+/**
+ * @brief Removes all remote players and frees the remote players array.
+ */
+static void release_remote_players_(void);
+
+/**
+ * @brief Starts a multiplayer session after the client has connected.
+ *
+ * @return true if session resources have been allocated.
+ */
+static bool session_begin_(void);
+
+/**
+ * @brief Ends current multiplayer session (if any) and releases its resources.
+ */
+static void session_end_(void);
 
 /**
  * @brief Reads states of multiplayer menu entities to interact with
@@ -278,21 +385,24 @@ static int CC_STDCALL Game__load_menu_hook_(const char** menu_file)
     /* If main menu, load the custom one instead */
     if (strcmp(*menu_file, "maps\\mainmenu.men") == 0)
     {
-        mp_client_disconnect(mp_->mp_client);
+        session_end_();
+        mp_->state = MULTIPLAYER_STATE_MAIN_MENU;
         const char custom_mainmenu_file_name[] = "maps\\asmp_mainmenu.men";
         const char* ptr = custom_mainmenu_file_name;
-        return mp_->Game__load_menu_trampoline((const char**)&ptr);
+        return mp_->hooks.Game__load_menu_trampoline((const char**)&ptr);
     }
     else if (strcmp(*menu_file, "maps\\asmp_play.men") == 0)
     {
         mp_->state = MULTIPLAYER_STATE_MULTIPLAYER_MENU;
     }
-    return mp_->Game__load_menu_trampoline(menu_file);
+    return mp_->hooks.Game__load_menu_trampoline(menu_file);
 }
 
 static int CC_THISCALL Game__tick_hook_(Game* this)
 {
     int result = ((Game__tick_t)FUNC_GAME_TICK)(ECX, EDX);
+    /* May destroy the multiplayer instance (and remove this hook), so mp_ must
+       not be accessed after this call. */
     multiplayer_tick();
     return result;
 }
@@ -300,8 +410,8 @@ static int CC_THISCALL Game__tick_hook_(Game* this)
 static int CC_THISCALL EntPlayer__set_armed_weapon_hook_(EntPlayer* this,
                                                          int weapon_slot_id)
 {
-    int result =
-        mp_->EntPlayer__set_armed_weapon_trampoline(ECX, EDX, weapon_slot_id);
+    int result = mp_->hooks.EntPlayer__set_armed_weapon_trampoline(
+        ECX, EDX, weapon_slot_id);
     if (result)
     {
         if (ECX == gameutils_get_player())
@@ -317,22 +427,13 @@ static int CC_THISCALL EntPlayer__set_armed_weapon_hook_(EntPlayer* this,
         {
             /* After changing weapon, player's name entity attaches to weapon
                entity. So, need to recalculate it's position. */
-            for (int i = 0;
-                 i < mp_client_get_max_players_number(mp_->mp_client); i++)
+            RemotePlayer* rp = find_remote_player_by_entity_(ECX);
+            if (rp && rp->nickname_entity)
             {
-                if (ECX && (mp_->remote_players[i].entity == ECX))
-                {
-                    if (mp_->remote_players[i].nickname_entity)
-                    {
-                        mp_->remote_players[i]
-                            .nickname_entity->entity.entity.x =
-                            ((Entity*)ECX)->x + NICKNAME_X_OFFSET;
-                        mp_->remote_players[i]
-                            .nickname_entity->entity.entity.y =
-                            ((Entity*)ECX)->y + NICKNAME_Y_OFFSET;
-                        break;
-                    }
-                }
+                rp->nickname_entity->entity.entity.x =
+                    ((Entity*)ECX)->x + NICKNAME_X_OFFSET;
+                rp->nickname_entity->entity.entity.y =
+                    ((Entity*)ECX)->y + NICKNAME_Y_OFFSET;
             }
         }
     }
@@ -365,143 +466,304 @@ static int CC_THISCALL EntPlayer__action_hook_(Entity* this, enEntAction action,
 
 static void CC_THISCALL Entity__set_anim_hook_(Entity* this, enAnim anim_id)
 {
-    if ((mp_->state_connected_substate == SCS_PLAY))
+    if (is_playing_() && (anim_id == ANI_DEATH || anim_id == ANI_DEATH2) &&
+        (ECX == (Entity*)gameutils_get_player() ||
+         find_remote_player_by_entity_(ECX)))
     {
-        if ((anim_id == ANI_DEATH) || (anim_id == ANI_DEATH2))
-        {
-            if (ECX == (Entity*)gameutils_get_player())
-            {
-                // TODO: Implement local player death logic here.
-                //       For now the code just prevents player from dying.
-                anim_id = ANI_STAND;
-                ECX->health = 110;
-            }
-            else
-            {
-                for (int i = 0;
-                     i < mp_client_get_max_players_number(mp_->mp_client); i++)
-                {
-                    if (ECX && (ECX == (Entity*)mp_->remote_players[i].entity))
-                    {
-                        // TODO: Implement rempote player death logic here.
-                        //       For now it just prevents player from dying.
-                        anim_id = ANI_STAND;
-                        ECX->health = 110;
-                        break;
-                    }
-                }
-            }
-        }
+        // TODO: Implement player death logic here.
+        //       For now it just prevents players from dying.
+        anim_id = ANI_STAND;
+        ECX->health = PLAYER_MAX_HEALTH;
     }
-    return mp_->Entity__set_anim_trampoline(ECX, EDX, anim_id);
+    return mp_->hooks.Entity__set_anim_trampoline(ECX, EDX, anim_id);
 }
 
 static long CC_STDCALL IDirect3DDevice8__end_scene_hook_(IDirect3DDevice8* dev)
 {
     typedef long(CC_STDCALL * IDirect3DDevice8__end_scene_t)(IDirect3DDevice8*);
 
-    Render__draw_colored_rect(game_globals_get_render(), 40, 40, 45, 45,
-                              0x77F04A9B);
-    /* Draw health bars */
     draw_health_bars_();
     return (
-        (IDirect3DDevice8__end_scene_t)(mp_->IDirect3DDevice8__end_scene_orig))(
+        (IDirect3DDevice8__end_scene_t)(mp_->hooks
+                                            .IDirect3DDevice8__end_scene_orig))(
         dev);
 }
 
 static void on_user_info_updated(MpClient* client, int id, MpUser* user)
 {
     (void)client;
-    mp_->remote_players[id].mp_player.mp_user = *user;
-    if (strcmp(user->name, mp_->remote_players[id].mp_player.mp_user.name) != 0)
+    RemotePlayer* rp = get_remote_player_(id);
+    if (rp && strcmp(user->name, rp->mp_player.mp_user.name) != 0)
     {
-        strcpy(mp_->remote_players[id].mp_player.mp_user.name, user->name);
-        mp_->remote_players[id].is_user_info_changed = true;
+        /* Nickname entity's text points to this buffer, so the displayed name
+           is updated as well. */
+        rp->mp_player.mp_user = *user;
+        rp->is_user_info_changed = true;
     }
 }
 
 static void on_actor_info_updated(MpClient* client, int id, MpActor* actor)
 {
     (void)client;
-    mp_->remote_players[id].mp_player.mp_actor = *actor;
-    mp_->remote_players[id].is_actor_info_changed = true;
+    RemotePlayer* rp = get_remote_player_(id);
+    if (rp)
+    {
+        rp->mp_player.mp_actor = *actor;
+        rp->is_actor_info_changed = true;
+        rp->actor_info_updated_ms = GetTickCount();
+    }
 }
 
 static void on_actor_shoot(MpClient* client, int id, float x, float y)
 {
     (void)client;
-    if (mp_->remote_players[id].state == RPS_SPAWNED)
+    RemotePlayer* rp = get_remote_player_(id);
+    if (rp && rp->state == RPS_SPAWNED)
     {
-        if (!((Entity*)mp_->remote_players[id].entity)
-                 ->__vftable->action((Entity*)mp_->remote_players[id].entity, 0,
-                                     ACT_GET_AMMO, 0, 0, 0))
+        Entity* entity = (Entity*)rp->entity;
+        if (!entity->__vftable->action(entity, 0, ACT_GET_AMMO, 0, 0, 0))
         {
-            ((Entity*)mp_->remote_players[id].entity)
-                ->__vftable->action((Entity*)mp_->remote_players[id].entity, 0,
-                                    ACT_ADD_AMMO, (void*)999999, 0, 0);
+            entity->__vftable->action(entity, 0, ACT_ADD_AMMO, (void*)999999, 0,
+                                      0);
         }
+        entity->__vftable->action(entity, 0, ACT_COOR_ATTACK, (void*)(int)x,
+                                  (void*)(int)y, 0);
+    }
+}
 
-        ((Entity*)mp_->remote_players[id].entity)
-            ->__vftable->action((Entity*)mp_->remote_players[id].entity, 0,
-                                ACT_COOR_ATTACK, (void*)(int)x, (void*)(int)y,
-                                0);
+static void on_player_left(MpClient* client, int id)
+{
+    (void)client;
+    RemotePlayer* rp = get_remote_player_(id);
+    if (rp)
+    {
+        console_log("Remote player %d left\n", id);
+        remove_remote_player_(rp);
     }
 }
 
 static bool set_hooks_(void)
 {
-    /* Game::wndproc hook */
-    if (eh_set_vmt_hook(&game_globals_get_game()->__vftable->wnd_proc, 0,
-                        Game__wnd_proc_hook_))
+    Hooks* h = &mp_->hooks;
+    Game_vtbl* game_vtbl = game_globals_get_game()->__vftable;
+
+    h->Game__wnd_proc_orig =
+        eh_set_vmt_hook(&game_vtbl->wnd_proc, 0, Game__wnd_proc_hook_);
+    if (!h->Game__wnd_proc_orig)
     {
-        /* Game::load_menu hook */
-        mp_->Game__load_menu_trampoline =
-            eh_set_trampoline_hook((void*)FUNC_LOAD_MENU, Game__load_menu_hook_,
-                                   8, EH_TT_TRAMPOLINE_JMP);
-        if (mp_->Game__load_menu_trampoline)
+        goto fail;
+    }
+    h->Game__load_menu_trampoline =
+        eh_set_trampoline_hook((void*)FUNC_LOAD_MENU, Game__load_menu_hook_,
+                               LOAD_MENU_HOOK_SIZE, EH_TT_TRAMPOLINE_JMP);
+    if (!h->Game__load_menu_trampoline)
+    {
+        goto fail;
+    }
+    h->Game__tick_orig = eh_set_vmt_hook(&game_vtbl->tick, 0, Game__tick_hook_);
+    if (!h->Game__tick_orig)
+    {
+        goto fail;
+    }
+    h->EntPlayer__set_armed_weapon_trampoline = eh_set_trampoline_hook(
+        (void*)FUNC_ENT_PLAYER_SET_ARMED_WEAPON,
+        EntPlayer__set_armed_weapon_hook_, SET_ARMED_WEAPON_HOOK_SIZE,
+        EH_TT_TRAMPOLINE_JMP);
+    if (!h->EntPlayer__set_armed_weapon_trampoline)
+    {
+        goto fail;
+    }
+    h->EntPlayer__action_orig = eh_set_vmt_hook(
+        &((Entity_vtbl*)ENT_PLAYER_VTBL)->action, 0, EntPlayer__action_hook_);
+    if (!h->EntPlayer__action_orig)
+    {
+        goto fail;
+    }
+    h->Entity__set_anim_trampoline = eh_set_trampoline_hook(
+        (void*)FUNC_ENTITY_SET_ANIM, Entity__set_anim_hook_, SET_ANIM_HOOK_SIZE,
+        EH_TT_TRAMPOLINE_JMP);
+    if (!h->Entity__set_anim_trampoline)
+    {
+        goto fail;
+    }
+    h->IDirect3DDevice8__end_scene_slot =
+        *(void***)(game_globals_get_render()->IDirect3DDevice8) +
+        END_SCENE_VMT_INDEX;
+    h->IDirect3DDevice8__end_scene_orig =
+        eh_set_vmt_hook(h->IDirect3DDevice8__end_scene_slot, 0,
+                        IDirect3DDevice8__end_scene_hook_);
+    if (!h->IDirect3DDevice8__end_scene_orig)
+    {
+        goto fail;
+    }
+    return true;
+
+fail:
+    unset_hooks_();
+    return false;
+}
+
+static void unset_hooks_(void)
+{
+    Hooks* h = &mp_->hooks;
+    Game_vtbl* game_vtbl = game_globals_get_game()->__vftable;
+
+    if (h->IDirect3DDevice8__end_scene_orig)
+    {
+        eh_unset_vmt_hook(h->IDirect3DDevice8__end_scene_slot, 0,
+                          h->IDirect3DDevice8__end_scene_orig);
+    }
+    if (h->Entity__set_anim_trampoline)
+    {
+        eh_unset_trampoline_hook((void*)FUNC_ENTITY_SET_ANIM,
+                                 h->Entity__set_anim_trampoline,
+                                 SET_ANIM_HOOK_SIZE, EH_TT_TRAMPOLINE_JMP);
+    }
+    if (h->EntPlayer__action_orig)
+    {
+        eh_unset_vmt_hook(&((Entity_vtbl*)ENT_PLAYER_VTBL)->action, 0,
+                          h->EntPlayer__action_orig);
+    }
+    if (h->EntPlayer__set_armed_weapon_trampoline)
+    {
+        eh_unset_trampoline_hook((void*)FUNC_ENT_PLAYER_SET_ARMED_WEAPON,
+                                 h->EntPlayer__set_armed_weapon_trampoline,
+                                 SET_ARMED_WEAPON_HOOK_SIZE,
+                                 EH_TT_TRAMPOLINE_JMP);
+    }
+    if (h->Game__tick_orig)
+    {
+        eh_unset_vmt_hook(&game_vtbl->tick, 0, h->Game__tick_orig);
+    }
+    if (h->Game__load_menu_trampoline)
+    {
+        eh_unset_trampoline_hook((void*)FUNC_LOAD_MENU,
+                                 h->Game__load_menu_trampoline,
+                                 LOAD_MENU_HOOK_SIZE, EH_TT_TRAMPOLINE_JMP);
+    }
+    if (h->Game__wnd_proc_orig)
+    {
+        eh_unset_vmt_hook(&game_vtbl->wnd_proc, 0, h->Game__wnd_proc_orig);
+    }
+    mem_set(h, 0, sizeof(*h));
+}
+
+static bool is_playing_(void)
+{
+    return mp_->state == MULTIPLAYER_STATE_CONNECTED &&
+           mp_->state_connected_substate == SCS_PLAY;
+}
+
+static RemotePlayer* get_remote_player_(int id)
+{
+    if (!mp_->remote_players || id < 0 || id >= mp_->remote_players_number)
+    {
+        return 0;
+    }
+    return &mp_->remote_players[id];
+}
+
+static RemotePlayer* find_remote_player_by_entity_(const void* entity)
+{
+    if (!entity)
+    {
+        return 0;
+    }
+    for (int i = 0; i < mp_->remote_players_number; i++)
+    {
+        if (mp_->remote_players[i].entity == entity)
         {
-            /* Game::tick hook */
-            if (eh_set_vmt_hook(&game_globals_get_game()->__vftable->tick, 0,
-                                Game__tick_hook_))
-            {
-                /* EntPlayer::set_armed_weapon hook */
-                mp_->EntPlayer__set_armed_weapon_trampoline =
-                    eh_set_trampoline_hook(
-                        (void*)FUNC_ENT_PLAYER_SET_ARMED_WEAPON,
-                        EntPlayer__set_armed_weapon_hook_, 5,
-                        EH_TT_TRAMPOLINE_JMP);
-                if (mp_->EntPlayer__set_armed_weapon_trampoline)
-                {
-                    /* EntPlayer::action hook */
-                    if (eh_set_vmt_hook(
-                            &((Entity_vtbl*)ENT_PLAYER_VTBL)->action, 0,
-                            &EntPlayer__action_hook_))
-                    {
-                        mp_->Entity__set_anim_trampoline =
-                            eh_set_trampoline_hook((void*)FUNC_ENTITY_SET_ANIM,
-                                                   Entity__set_anim_hook_, 8,
-                                                   EH_TT_TRAMPOLINE_JMP);
-                        /* Entity::set_anim hook */
-                        if (mp_->Entity__set_anim_trampoline)
-                        {
-                            /* IDirect3DDevice8::EndScene hook */
-                            mp_->IDirect3DDevice8__end_scene_orig =
-                                eh_set_vmt_hook(
-                                    *(void***)(game_globals_get_render()
-                                                   ->IDirect3DDevice8) +
-                                        35,
-                                    0, IDirect3DDevice8__end_scene_hook_);
-                            if (mp_->IDirect3DDevice8__end_scene_orig)
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
+            return &mp_->remote_players[i];
         }
     }
-    return false;
+    return 0;
+}
+
+static void remove_remote_player_(RemotePlayer* rp)
+{
+    Entity* entity = (Entity*)rp->entity;
+    if (rp->nickname_entity)
+    {
+        /* Text points into rp, which is about to be reset or freed */
+        static char empty_text[] = "";
+        rp->nickname_entity->text_70 = empty_text;
+    }
+    /* Detach the entity first so hooks triggered by the destruction (e.g.
+       death animation) no longer treat it as a remote player. */
+    rp->entity = 0;
+    rp->state = RPS_NOT_SPAWNED;
+    if (entity)
+    {
+        entity->__vftable->action(entity, 0, ACT_DESTROY_UNIT, 0, 0, 0);
+    }
+    mem_set(rp, 0, sizeof(*rp));
+}
+
+static Vid* get_remote_player_vid_(int id)
+{
+    /* Entities keep a pointer to their vid and may be released by the game
+       after the remote player slot is reset, or even after this module is
+       unloaded. Vids are therefore allocated once per slot on the process heap
+       and intentionally never freed. A slot's vid is always a copy of the same
+       default player vid, so reusing it for a new entity is safe. */
+    static Vid* vids[MP_MAX_PLAYERS];
+    if (id < 0 || id >= MP_MAX_PLAYERS)
+    {
+        return 0;
+    }
+    if (!vids[id])
+    {
+        vids[id] = mem_alloc(sizeof(*vids[id]));
+        if (vids[id])
+        {
+            *vids[id] =
+                *game_globals_get_game()->vids[VID_009_UNIT_PLAYER_MALE_LEGS];
+        }
+    }
+    return vids[id];
+}
+
+static void release_remote_players_(void)
+{
+    if (mp_->remote_players)
+    {
+        for (int i = 0; i < mp_->remote_players_number; i++)
+        {
+            remove_remote_player_(&mp_->remote_players[i]);
+        }
+        mem_free(mp_->remote_players);
+        mp_->remote_players = 0;
+    }
+    mp_->remote_players_number = 0;
+}
+
+static bool session_begin_(void)
+{
+    release_remote_players_();
+    int players_number = mp_client_get_max_players_number(mp_->mp_client);
+    mp_->remote_players =
+        mem_alloc(sizeof(*mp_->remote_players) * players_number);
+    if (!mp_->remote_players)
+    {
+        return false;
+    }
+    mem_set(mp_->remote_players, 0,
+            sizeof(*mp_->remote_players) * players_number);
+    mp_->remote_players_number = players_number;
+    mp_->state_connected_substate = SCS_JUST_CONNECTED;
+    mp_->state = MULTIPLAYER_STATE_CONNECTED;
+    return true;
+}
+
+static void session_end_(void)
+{
+    mp_client_disconnect(mp_->mp_client);
+    release_remote_players_();
+    mp_->state_connected_substate = SCS_JUST_CONNECTED;
+    if (mp_->state == MULTIPLAYER_STATE_CONNECTED)
+    {
+        mp_->state = MULTIPLAYER_STATE_NONE;
+    }
 }
 
 static bool read_mp_menu_info_(MultiplayerMenuInfo* multiplayer_menu_info)
@@ -554,9 +816,15 @@ static bool parse_ip_port_(const char* str, char* ip, uint16_t* port)
     {
         return false;
     }
+    char* port_end = NULL;
+    long port_value = strtol(colon_pos + 1, &port_end, 10);
+    if (*port_end != '\0' || port_value < 1 || port_value > 65535)
+    {
+        return false;
+    }
     strncpy(ip, str, ip_len);
     ip[ip_len] = '\0';
-    *port = atoi(colon_pos + 1);
+    *port = (uint16_t)port_value;
     return true;
 }
 
@@ -635,22 +903,14 @@ static void handle_multiplayer_state_multiplayer_menu_(void)
         }
         case MP_CLIENT_STATE_CONNECTED:
         {
-            // TODO: Move functionality from this case to SPMS_CONNECTED.
-            mp_->remote_players =
-                mem_alloc(sizeof(*mp_->remote_players) *
-                          mp_client_get_max_players_number(mp_->mp_client));
-            if (mp_->remote_players)
+            if (session_begin_())
             {
-                mem_set(mp_->remote_players, 0,
-                        sizeof(*mp_->remote_players) *
-                            mp_client_get_max_players_number(mp_->mp_client));
                 substate = SPMS_CONNECTED;
-                mp_->state_connected_substate = SCS_JUST_CONNECTED;
-                mp_->state = MULTIPLAYER_STATE_CONNECTED;
             }
             else
             {
                 // TODO: Not exactly CONNECTION failed, but allocation failed.
+                mp_client_disconnect(mp_->mp_client);
                 substate = SPMS_CONNECTION_FAILED;
             }
             break;
@@ -763,27 +1023,27 @@ static void handle_multiplayer_state_connected_(void)
 
 static void handle_remote_players_(void)
 {
-    for (int i = 0; i < mp_client_get_max_players_number(mp_->mp_client); i++)
+    for (int i = 0; i < mp_->remote_players_number; i++)
     {
-        /* Handle user-related changes */
-
-        /* Handle actor-related changes */
-        // TOOD: Add if-connected check.
         RemotePlayer* rp = &mp_->remote_players[i];
+        if (rp->state != RPS_NOT_SPAWNED &&
+            GetTickCount() - rp->actor_info_updated_ms >
+                REMOTE_PLAYER_TIMEOUT_MS)
+        {
+            console_log("Remote player %d timed out\n", i);
+            remove_remote_player_(rp);
+            continue;
+        }
         switch (rp->state)
         {
         case RPS_NOT_SPAWNED:
         {
-            if (rp->is_actor_info_changed)
+            Vid* vid = get_remote_player_vid_(i);
+            if (rp->is_actor_info_changed && vid)
             {
-                /* Create remote player entity */
-                /* Copy default player vid */
-                rp->vid = *game_globals_get_game()
-                               ->vids[VID_009_UNIT_PLAYER_MALE_LEGS];
-                /* Create entity */
                 rp->entity = (EntPlayer*)gameutils_create_entity(
-                    &rp->vid, rp->mp_player.mp_actor.x,
-                    rp->mp_player.mp_actor.y, rp->mp_player.mp_actor.z);
+                    vid, rp->mp_player.mp_actor.x, rp->mp_player.mp_actor.y,
+                    rp->mp_player.mp_actor.z);
                 rp->state = RPS_SPAWNING;
             }
             break;
@@ -868,12 +1128,11 @@ static void handle_remote_players_(void)
 
 static void draw_health_bars_(void)
 {
-    if (!mp_ || mp_->state_connected_substate != SCS_PLAY ||
-        !mp_->remote_players)
+    if (!is_playing_())
     {
         return;
     }
-    for (int i = 0; i < mp_client_get_max_players_number(mp_->mp_client); i++)
+    for (int i = 0; i < mp_->remote_players_number; i++)
     {
         if (mp_->remote_players[i].state == RPS_SPAWNED)
         {
@@ -884,9 +1143,12 @@ static void draw_health_bars_(void)
             x -= game_globals_get_game()->camera_x;
             y -= game_globals_get_game()->camera_y;
             /* Calculate health bar value len */
-            uint8_t max_hp = 110; // TODO: Should be received from server.
-            float hp_len = mp_->remote_players[i].mp_player.mp_actor.health *
-                           (HEALTHBAR_WIDTH - 2) / max_hp;
+            uint8_t health = mp_->remote_players[i].mp_player.mp_actor.health;
+            if (health > PLAYER_MAX_HEALTH)
+            {
+                health = PLAYER_MAX_HEALTH;
+            }
+            float hp_len = health * (HEALTHBAR_WIDTH - 2) / PLAYER_MAX_HEALTH;
             /* Draw borders */
             Render__draw_colored_rect(game_globals_get_render(), x, y,
                                       x + HEALTHBAR_WIDTH, y + HEALTHBAR_HEIGHT,
@@ -904,53 +1166,85 @@ static void draw_health_bars_(void)
     }
 }
 
-bool multiplayer_init(void)
+static void destroy_(void)
 {
-    if (!mp_)
-    {
-        mp_ = mem_alloc(sizeof(Multiplayer));
-        if (mp_)
-        {
-            mp_->mp_client = mp_client_create();
-            if (mp_->mp_client)
-            {
-                /* Set multiplayer client callbacks */
-                mp_client_set_user_sync_callback(mp_->mp_client,
-                                                 &on_user_info_updated);
-                mp_client_set_actor_sync_callback(mp_->mp_client,
-                                                  &on_actor_info_updated);
-                mp_client_set_actor_shoot_callback(mp_->mp_client,
-                                                   &on_actor_shoot);
-                if (set_hooks_())
-                {
-                    return true;
-                }
-                mp_client_destroy(mp_->mp_client);
-            }
-            mem_free(mp_);
-            mp_ = 0;
-        }
-    }
-    return mp_ != 0;
+    session_end_();
+    unset_hooks_();
+    mp_client_destroy(mp_->mp_client);
+    mem_free(mp_);
+    mp_ = 0;
+    InterlockedExchange(&is_running_, 0);
 }
 
-void multiplayer_destroy(void)
+bool multiplayer_init(void)
 {
     if (mp_)
     {
-        mem_free(mp_);
-        mp_ = 0;
+        return true;
     }
+    mp_ = mem_alloc(sizeof(*mp_));
+    if (!mp_)
+    {
+        return false;
+    }
+    mem_set(mp_, 0, sizeof(*mp_));
+    mp_->mp_client = mp_client_create();
+    if (mp_->mp_client)
+    {
+        mp_client_set_user_sync_callback(mp_->mp_client, &on_user_info_updated);
+        mp_client_set_actor_sync_callback(mp_->mp_client,
+                                          &on_actor_info_updated);
+        mp_client_set_actor_shoot_callback(mp_->mp_client, &on_actor_shoot);
+        mp_client_set_player_left_callback(mp_->mp_client, &on_player_left);
+        if (set_hooks_())
+        {
+            InterlockedExchange(&pending_commands_, 0);
+            InterlockedExchange(&is_running_, 1);
+            return true;
+        }
+        mp_client_destroy(mp_->mp_client);
+    }
+    mem_free(mp_);
+    mp_ = 0;
+    return false;
+}
+
+void multiplayer_post_command(MultiplayerCommand command)
+{
+    InterlockedOr(&pending_commands_, (LONG)command);
+}
+
+bool multiplayer_is_running(void)
+{
+    return InterlockedCompareExchange(&is_running_, 0, 0) != 0;
 }
 
 void multiplayer_tick(void)
 {
     if (!mp_)
     {
-        // TODO: Looks like this check can be removed.
         return;
     }
+
+    LONG commands = InterlockedExchange(&pending_commands_, 0);
+    if (commands & MULTIPLAYER_COMMAND_SHUTDOWN)
+    {
+        destroy_();
+        return;
+    }
+    if (commands & MULTIPLAYER_COMMAND_SPAWN_WEAPONS)
+    {
+        gameutils_spawn_weapons();
+    }
+
     mp_client_tick(mp_->mp_client); // TODO: Tick only if connected/connecting.
+
+    if (mp_->state == MULTIPLAYER_STATE_CONNECTED &&
+        mp_client_get_state(mp_->mp_client) != MP_CLIENT_STATE_CONNECTED)
+    {
+        console_log("Connection to server lost\n");
+        session_end_();
+    }
 
     switch (mp_->state)
     {
@@ -975,9 +1269,4 @@ void multiplayer_tick(void)
         break;
     }
     }
-}
-
-Multiplayer* multiplayer_instance(void)
-{
-    return mp_;
 }

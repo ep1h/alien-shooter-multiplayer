@@ -51,10 +51,11 @@ void mp_client_tick(MpClient* client);
  * @param client Pointer to client instance.
  * @param ip     Server IP address.
  * @param port   Server port.
- * @param name   Player name. Max length is defined in MP_MAX_NAME_LEN macro.
+ * @param name   Player name. Names longer than MP_MAX_NAME_LEN are truncated.
  *
- * @return true if the client has not yet been connected, current client state
- *         allows connection request and arguments are valid.
+ * @return true if the current client state allows connection request,
+ *         arguments are valid and connection attempt has been started. The
+ *         attempt result is reported through mp_client_get_state().
  */
 bool mp_client_connection_request(MpClient* client, const char* ip,
                                   uint16_t port, const char* name);
@@ -98,6 +99,16 @@ void mp_client_set_actor_shoot_callback(MpClient* client,
                                         void (*callback)(MpClient* client,
                                                          int id, float x,
                                                          float y));
+
+/**
+ * @brief Sets callback that will be called when a remote player leaves.
+ *
+ * @param client   Pointer to client instance.
+ * @param callback Callback function pointer.
+ */
+void mp_client_set_player_left_callback(MpClient* client,
+                                        void (*callback)(MpClient* client,
+                                                         int id));
 
 /**
  * @brief Sends packet about shooting to coordinates.

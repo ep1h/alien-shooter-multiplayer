@@ -13,16 +13,15 @@
 
 
 /**
- * @brief Substates related to connection state.
+ * @brief Substates of MP_CLIENT_STATE_CONNECTING.
  */
-typedef enum MpClientStateConnectedSubstate
+typedef enum MpClientConnectingSubstate
 {
-    STATE_CONNECTING_SUBSTATE_IDLE = 0,
-    STATE_CONNECTING_SUBSTATE_CONNECTING,
-    STATE_CONNECTING_SUBSTATE_CONNECTED,
-    STATE_CONNECTING_SUBSTATE_TOP_LEVEL_CONNECTING,
-    STATE_CONNECTING_SUBSTATE_TOP_LEVEL_JUST_CONNECTED,
-} MpClientStateConnectedSubstate;
+    /* Waiting for the low-level (epnet) connection */
+    CONNECTING_SUBSTATE_TRANSPORT = 0,
+    /* Waiting for the top-level connection response */
+    CONNECTING_SUBSTATE_HANDSHAKE,
+} MpClientConnectingSubstate;
 
 
 typedef struct Player
@@ -35,6 +34,9 @@ typedef struct Player
 typedef struct MpClient
 {
     MpClientState state;
+    MpClientConnectingSubstate connecting_substate;
+    unsigned long connecting_started_ms;
+    unsigned long connection_request_sent_ms;
     epnet_client_t* nc;
     unsigned long tick_time_ms;
     unsigned long prev_tick_time_ms;
@@ -43,24 +45,32 @@ typedef struct MpClient
     void (*user_sync_callback)(MpClient* client, int id, MpUser* user);
     void (*actor_sync_callback)(MpClient* client, int id, MpActor* actor);
     void (*actor_shoot_callback)(MpClient* client, int id, float x, float y);
+    void (*player_left_callback)(MpClient* client, int id);
 } MpClient;
 
 
 /**
- * @brief Sends top-level client connection request and switches to the next
- *        substate.
+ * @brief Sends top-level connection request.
  *
  * @param client Pointer to client instance.
  */
-static void handle_state_connecting_substate_connected_(MpClient* client);
+static void send_connection_request_(MpClient* client);
+
+/**
+ * @brief Aborts connection attempt and switches to failed state.
+ *
+ * @param client Pointer to client instance.
+ */
+static void fail_connection_(MpClient* client);
 
 /**
  * @brief Waits for top-level connection response.
  *
  * @param client Pointer to client instance.
+ *
+ * @return true if a valid response has been received.
  */
-static bool handle_state_connecting_substate_top_level_connecting_(
-    MpClient* client);
+static bool process_connection_response_(MpClient* client);
 
 /**
  * @brief Handles connecting state.
@@ -83,41 +93,52 @@ static void handle_state_connected_(MpClient* client);
  */
 static void process_received_packets_(MpClient* client);
 
+/**
+ * @brief Checks that a player id received from server is in valid range.
+ *
+ * @param client Pointer to client instance.
+ * @param id     Player id.
+ */
+static bool is_player_id_valid_(const MpClient* client, uint8_t id);
 
-static void handle_state_connecting_substate_connected_(MpClient* client)
+
+static void send_connection_request_(MpClient* client)
 {
-    /* Build top-level client connection request */
     uint8_t buf[sizeof(MpCPacketConnectionRequest) + MP_MAX_NAME_LEN];
     MpCPacketConnectionRequest* packet = (MpCPacketConnectionRequest*)buf;
-    packet->name_len = strlen(client->local_player.mp_player.mp_user.name);
-    strncpy_s(packet->name, MP_MAX_NAME_LEN,
-              client->local_player.mp_player.mp_user.name, MP_MAX_NAME_LEN);
+    const char* name = client->local_player.mp_player.mp_user.name;
+    packet->name_len = (uint8_t)strnlen(name, MP_MAX_NAME_LEN);
+    mem_copy(packet->name, name, packet->name_len);
     epnet_client_send(client->nc, MPT_C_CONNECTION_REQUEST, buf,
                       sizeof(*packet) + packet->name_len);
+    client->connection_request_sent_ms = client->tick_time_ms;
 }
 
-static bool handle_state_connecting_substate_top_level_connecting_(
-    MpClient* client)
+static void fail_connection_(MpClient* client)
+{
+    epnet_client_disconnect(client->nc);
+    client->state = MP_CLIENT_STATE_CONNECTION_FAILED;
+}
+
+static bool process_connection_response_(MpClient* client)
 {
     epnet_event_t ev;
     while (epnet_client_poll_events(client->nc, &ev))
     {
-        if (ev.type == EPNET_EVENT_PACKET &&
-            ev.data.packet.pkt_type == MPT_S_CONNECTION_RESPONSE)
-        {
-            if (ev.data.packet.len != (int)sizeof(MpSPacketConnectionResponse))
-            {
-                continue;
-            }
-            MpSPacketConnectionResponse* response =
-                (MpSPacketConnectionResponse*)ev.data.packet.data;
-            client->server_configuration = response->server_configuration;
-            return true;
-        }
         if (ev.type == EPNET_EVENT_DISCONNECTED)
         {
-            client->state = MP_CLIENT_STATE_CONNECTION_FAILED;
+            fail_connection_(client);
             return false;
+        }
+        if (ev.type == EPNET_EVENT_PACKET &&
+            ev.data.packet.pkt_type == MPT_S_CONNECTION_RESPONSE &&
+            mp_packet_is_valid(ev.data.packet.pkt_type, ev.data.packet.data,
+                               ev.data.packet.len))
+        {
+            const MpSPacketConnectionResponse* response =
+                (const MpSPacketConnectionResponse*)ev.data.packet.data;
+            client->server_configuration = response->server_configuration;
+            return true;
         }
     }
     return false;
@@ -125,58 +146,48 @@ static bool handle_state_connecting_substate_top_level_connecting_(
 
 static void handle_state_connecting_(MpClient* client)
 {
-    static MpClientStateConnectedSubstate connecting_substate =
-        STATE_CONNECTING_SUBSTATE_IDLE;
-
-    switch (connecting_substate)
+    if ((client->tick_time_ms - client->connecting_started_ms) >=
+        MP_HANDSHAKE_TIMEOUT_MS)
     {
-    case STATE_CONNECTING_SUBSTATE_IDLE:
-    {
-        connecting_substate = STATE_CONNECTING_SUBSTATE_CONNECTING;
-        break;
+        fail_connection_(client);
+        return;
     }
-    case STATE_CONNECTING_SUBSTATE_CONNECTING:
+
+    switch (client->connecting_substate)
+    {
+    case CONNECTING_SUBSTATE_TRANSPORT:
     {
         epnet_event_t ev;
         while (epnet_client_poll_events(client->nc, &ev))
         {
             if (ev.type == EPNET_EVENT_CONNECTED)
             {
-                connecting_substate = STATE_CONNECTING_SUBSTATE_CONNECTED;
+                send_connection_request_(client);
+                client->connecting_substate = CONNECTING_SUBSTATE_HANDSHAKE;
                 return;
             }
             if (ev.type == EPNET_EVENT_DISCONNECTED)
             {
-                connecting_substate = STATE_CONNECTING_SUBSTATE_IDLE;
-                client->state = MP_CLIENT_STATE_CONNECTION_FAILED;
+                fail_connection_(client);
                 return;
             }
         }
         break;
     }
-    case STATE_CONNECTING_SUBSTATE_CONNECTED:
+    case CONNECTING_SUBSTATE_HANDSHAKE:
     {
-        /* Send top level connection request */
-        handle_state_connecting_substate_connected_(client);
-        connecting_substate = STATE_CONNECTING_SUBSTATE_TOP_LEVEL_CONNECTING;
-        break;
-    }
-    case STATE_CONNECTING_SUBSTATE_TOP_LEVEL_CONNECTING:
-    {
-        /* Wait for top level connection response */
-        if (handle_state_connecting_substate_top_level_connecting_(client))
+        if (process_connection_response_(client))
         {
-            connecting_substate =
-                STATE_CONNECTING_SUBSTATE_TOP_LEVEL_JUST_CONNECTED;
+            client->state = MP_CLIENT_STATE_CONNECTED;
         }
-        break;
-    }
-    case STATE_CONNECTING_SUBSTATE_TOP_LEVEL_JUST_CONNECTED:
-    {
-        /* Reset connecting substate for future calls */
-        connecting_substate = STATE_CONNECTING_SUBSTATE_IDLE;
-        /* Transit to connected state */
-        client->state = MP_CLIENT_STATE_CONNECTED;
+        else if (client->state == MP_CLIENT_STATE_CONNECTING &&
+                 (client->tick_time_ms - client->connection_request_sent_ms) >=
+                     MP_HANDSHAKE_RETRY_MS)
+        {
+            /* Request and response are unreliable packets, so retransmit
+               until a response arrives or the attempt times out. */
+            send_connection_request_(client);
+        }
         break;
     }
     }
@@ -191,8 +202,7 @@ static void handle_state_connected_(MpClient* client)
         /* Send actual user info */
         MpCPacketUserSync packet;
         packet.mp_user = client->local_player.mp_player.mp_user;
-        epnet_client_send(client->nc, MPT_C_USER_SYNC, &packet,
-                          sizeof(packet));
+        epnet_client_send(client->nc, MPT_C_USER_SYNC, &packet, sizeof(packet));
         client->local_player.user_sync_updated_time_ms = client->tick_time_ms;
     }
 
@@ -221,7 +231,9 @@ static void process_received_packets_(MpClient* client)
             client->state = MP_CLIENT_STATE_INITED;
             return;
         }
-        if (ev.type != EPNET_EVENT_PACKET)
+        if (ev.type != EPNET_EVENT_PACKET ||
+            !mp_packet_is_valid(ev.data.packet.pkt_type, ev.data.packet.data,
+                                ev.data.packet.len))
         {
             continue;
         }
@@ -233,8 +245,12 @@ static void process_received_packets_(MpClient* client)
                 (MpSPacketUsersSync*)ev.data.packet.data;
             for (uint8_t i = 0; i < mp_packet->num_items; ++i)
             {
-                client->user_sync_callback(client, mp_packet->items[i].id,
-                                           &mp_packet->items[i].mp_user);
+                if (client->user_sync_callback &&
+                    is_player_id_valid_(client, mp_packet->items[i].id))
+                {
+                    client->user_sync_callback(client, mp_packet->items[i].id,
+                                               &mp_packet->items[i].mp_user);
+                }
             }
             break;
         }
@@ -244,16 +260,35 @@ static void process_received_packets_(MpClient* client)
                 (MpSPacketActorsSync*)ev.data.packet.data;
             for (uint8_t i = 0; i < mp_packet->num_items; ++i)
             {
-                client->actor_sync_callback(client, mp_packet->items[i].id,
-                                            &mp_packet->items[i].mp_actor);
+                if (client->actor_sync_callback &&
+                    is_player_id_valid_(client, mp_packet->items[i].id))
+                {
+                    client->actor_sync_callback(client, mp_packet->items[i].id,
+                                                &mp_packet->items[i].mp_actor);
+                }
             }
             break;
         }
         case MPT_S_SHOOT:
         {
             MpSPacketShoot* shoot = (MpSPacketShoot*)ev.data.packet.data;
-            client->actor_shoot_callback(client, shoot->player_id, shoot->x,
-                                         shoot->y);
+            if (client->actor_shoot_callback &&
+                is_player_id_valid_(client, shoot->player_id))
+            {
+                client->actor_shoot_callback(client, shoot->player_id, shoot->x,
+                                             shoot->y);
+            }
+            break;
+        }
+        case MPT_S_PLAYER_LEFT:
+        {
+            MpSPacketPlayerLeft* left =
+                (MpSPacketPlayerLeft*)ev.data.packet.data;
+            if (client->player_left_callback &&
+                is_player_id_valid_(client, left->player_id))
+            {
+                client->player_left_callback(client, left->player_id);
+            }
             break;
         }
         default:
@@ -262,6 +297,11 @@ static void process_received_packets_(MpClient* client)
         }
         }
     }
+}
+
+static bool is_player_id_valid_(const MpClient* client, uint8_t id)
+{
+    return id < client->server_configuration.max_clients;
 }
 
 MpClient* mp_client_create(void)
@@ -274,6 +314,7 @@ MpClient* mp_client_create(void)
         client->nc = epnet_client_create();
         if (client->nc)
         {
+            client->state = MP_CLIENT_STATE_INITED;
             client->prev_tick_time_ms = time_get_ms();
             return client;
         }
@@ -342,18 +383,25 @@ bool mp_client_connection_request(MpClient* client, const char* ip,
     {
         return false;
     }
-    /* Store user name */
-    if (strncpy_s(client->local_player.mp_player.mp_user.name,
-                  MP_MAX_NAME_LEN + 1, name, MP_MAX_NAME_LEN) != 0)
+    /* Store user name, truncated to MP_MAX_NAME_LEN characters */
+    size_t name_len = strnlen(name, MP_MAX_NAME_LEN);
+    if (name_len == 0)
     {
         return false;
     }
-    /* Send connection request */
+    char* stored_name = client->local_player.mp_player.mp_user.name;
+    mem_copy(stored_name, name, name_len);
+    stored_name[name_len] = '\0';
+    /* Start low-level connection */
     if (epnet_client_connect(client->nc, ip, port) != 0)
     {
         return false;
     }
+    mem_set(&client->server_configuration, 0,
+            sizeof(client->server_configuration));
     client->state = MP_CLIENT_STATE_CONNECTING;
+    client->connecting_substate = CONNECTING_SUBSTATE_TRANSPORT;
+    client->connecting_started_ms = time_get_ms();
     return true;
 }
 
@@ -395,6 +443,16 @@ void mp_client_set_actor_shoot_callback(MpClient* client,
     if (client)
     {
         client->actor_shoot_callback = callback;
+    }
+}
+
+void mp_client_set_player_left_callback(MpClient* client,
+                                        void (*callback)(MpClient* client,
+                                                         int id))
+{
+    if (client)
+    {
+        client->player_left_callback = callback;
     }
 }
 

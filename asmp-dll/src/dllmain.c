@@ -7,9 +7,11 @@
 #include <windows.h>
 #include "utils/console/console.h"
 #include "multiplayer.h"
-#include "gameutils.h"
-#include "game/api.h"
 
+#define KEY_POLL_INTERVAL_MS 100
+/* Time for the game thread to leave DLL code after the multiplayer component
+   has been destroyed and before the DLL is unloaded. */
+#define UNLOAD_GRACE_PERIOD_MS 500
 
 static HINSTANCE instance_handle = 0;
 
@@ -38,14 +40,18 @@ BOOL WINAPI DllMain(HMODULE hinst, DWORD reason, LPVOID reserved);
 static bool dllmain_init(void);
 
 /**
- * @brief Cleanup logic before DLL unloading.
- */
-static void dllmain_destroy(void);
-
-/**
- * @brief Main loop of the DLL.
+ * @brief Main loop of the DLL. Polls hotkeys and returns once the multiplayer
+ *        component has been shut down.
  */
 static void dllmain_loop(void);
+
+/**
+ * @brief Checks whether a key has been pressed since the previous call.
+ *
+ * @param[in]     vkey        Virtual key code.
+ * @param[in,out] was_pressed Key state from the previous call.
+ */
+static bool is_key_just_pressed_(int vkey, bool* was_pressed);
 
 /**
  * @brief Main thread of the DLL.
@@ -65,27 +71,33 @@ static bool dllmain_init(void)
     return false;
 }
 
-static void dllmain_destroy(void)
+static bool is_key_just_pressed_(int vkey, bool* was_pressed)
 {
-    multiplayer_destroy();
-    console_destroy();
+    bool is_pressed = (GetAsyncKeyState(vkey) & 0x8000) != 0;
+    bool result = is_pressed && !*was_pressed;
+    *was_pressed = is_pressed;
+    return result;
 }
 
 static void dllmain_loop(void)
 {
-    while (1)
+    bool f6_pressed = false;
+    bool f12_pressed = false;
+    /* Game state is only modified on the game thread, so hotkeys are posted
+       as commands instead of being executed here. */
+    while (multiplayer_is_running())
     {
-        Sleep(100);
-        if (GetAsyncKeyState(VK_F6) & 0x8000)
+        Sleep(KEY_POLL_INTERVAL_MS);
+        if (is_key_just_pressed_(VK_F6, &f6_pressed))
         {
-            gameutils_spawn_weapons();
-            Sleep(1000);
+            multiplayer_post_command(MULTIPLAYER_COMMAND_SPAWN_WEAPONS);
         }
-        if (GetAsyncKeyState(VK_F12) & 0x8000)
+        if (is_key_just_pressed_(VK_F12, &f12_pressed))
         {
-            break;
+            multiplayer_post_command(MULTIPLAYER_COMMAND_SHUTDOWN);
         }
     }
+    Sleep(UNLOAD_GRACE_PERIOD_MS);
 }
 
 static DWORD WINAPI dllmain_entry(LPVOID param)
@@ -95,7 +107,7 @@ static DWORD WINAPI dllmain_entry(LPVOID param)
     {
         console_log("dllmain_entry()\n");
         dllmain_loop();
-        dllmain_destroy();
+        console_destroy();
     }
     FreeLibraryAndExitThread(instance_handle, 0);
     return 0;

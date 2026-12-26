@@ -5,6 +5,8 @@ Alien Shooter is a single-player isometric top-down shooter released in 2003. Th
 - [Repository navigation](#Repository-navigation)
 - [Prerequisites](#Prerequisites)
 - [Build](#Build)
+- [Usage](#Usage)
+- [Tests](#Tests)
 - [Injection in game process](#Injection-in-game-process)
 - [Server-client architecture](#Server-client-architecture)
 - [Demonstration](#Demonstration)
@@ -54,6 +56,10 @@ apt-get install mingw-w64
 ```bash
 git clone --recursive https://github.com/ep1h/alien-shooter-multiplayer
 ```
+If the repository was cloned without `--recursive`, fetch the submodules ([ehook](/common/ehook), [epnet](/common/epnet), [eztest](/test/eztest)) manually:
+```bash
+git submodule update --init --recursive
+```
 
 2. Navigate to the root directory of the project.
 ```bash
@@ -79,6 +85,33 @@ On successful build, asmp-server will be located at `asmp-server/build/asmp-serv
 On successful build, asmp-exe-patcher will be located at `asmp-exe-patcher/build/asmp-exe-p4tch.exe` path.
 
 Note: The patcher name uses a '4' instead of 'a', because Windows automatically adds admin rights requirements to run .exe files with "patch" pattern in the name.
+
+Every component accepts `CFG=debug` to build an unoptimized binary with debug symbols, e.g. `./mingw32-make asmp-dll build CFG=debug`.
+
+## Usage
+1. Patch the game executable (see [Injection in game process](#Injection-in-game-process)) and copy `asmp.dll` into the game directory. Copy the contents of [/game/AlienShooter](/game/AlienShooter) (modified menu files in `Maps`) into the game directory as well.
+2. Start the server:
+```bash
+asmp-server.exe <port> [max_players]
+```
+`max_players` is optional (default: `4`, maximum: `16`). Press `Ctrl+C` to stop the server gracefully.
+
+3. Launch the game, open the multiplayer menu from the main menu, enter a nickname and the server address in `ip:port` format, and connect.
+
+In-game hotkeys:
+| Key   | Action                                              |
+| ----- | --------------------------------------------------- |
+| `F6`  | Spawn weapons near the local player (debug helper). |
+| `F12` | Disconnect, remove all hooks and unload `asmp.dll`. |
+
+When a player disconnects, the server notifies the remaining players and the player's unit is removed from their maps. If that notification is lost, the unit is removed once the server stops syncing it for 3 seconds.
+
+## Tests
+Unit tests are built per test file; `ENTRY` is the test file name without extension:
+```bash
+./mingw32-make test build ENTRY=protocol_tests
+```
+The resulting executable is located at `test/build/test_protocol_tests.exe`.
 
 
 ## Documentation
@@ -122,13 +155,16 @@ All the logic described in the current chapter is automated and performed by the
 ## Server-client architecture
 The server-client architecture is divided into two parts:
 ### 1. Low-level server-client
-The core server-client logic handles connection, disconnection, and connection maintenance (source code can be found at: [/common/src/net](/common/src/net)). This component is designed to be reusable in other projects, as it does not contain any project-specific logic.
+Connection, disconnection and connection maintenance over UDP are handled by the [epnet](/common/epnet) library (submodule). It contains no project-specific logic and is reusable in other projects.
 
-The low-level client does not create additional threads for receiving or sending data. Instead, it employs a state machine for non-blocking processing of the current state when the ```net_client_tick``` function is called. This approach enables complete integration of the send/receive logic into the game loop.
+The client does not create additional threads for receiving or sending data. Instead, it is polled from the game loop in a non-blocking way, which fully integrates the send/receive logic into the game tick.
 ### 2. Top-level server-client
 Extends the low-level server-client to provide functionality for online play.  
 Top-level server implementation: [/asmp-server](/asmp-server)  
-Top-level client implementation: [/asmp-dll/src/multiplayer/client](/asmp-dll/src/multiplayer/client)
+Top-level client implementation: [/asmp-dll/src/multiplayer/client](/asmp-dll/src/multiplayer/client)  
+Wire protocol: [/common/src/multiplayer_protocol.h](/common/src/multiplayer_protocol.h)
+
+After the transport connection is established, the client sends a connection request (nickname) and retransmits it until the server responds with the server configuration (max players, map), or until the handshake times out. Every received packet is validated (type, exact length, element counts, string termination, player id range) by `mp_packet_is_valid` on both sides before it is processed; malformed packets are dropped.
 
 ## Demonstration
 ### Menu

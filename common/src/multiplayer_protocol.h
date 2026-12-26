@@ -1,12 +1,14 @@
 #ifndef MULTIPLAYER_PROTOCOL
 #define MULTIPLAYER_PROTOCOL
 
+#include <stdbool.h>
 #include <stdint.h>
 
+#define MP_MAX_PLAYERS               16
 #define MP_MAX_NAME_LEN              15
 #define MP_MAX_MAP_NAME_LEN          24
-#define MP_RECV_TIMEOUT_MS           5000
-#define MP_SEND_TIMEOUT_MS           5000
+#define MP_HANDSHAKE_TIMEOUT_MS      5000
+#define MP_HANDSHAKE_RETRY_MS        500
 #define MP_USER_SYNC_UPDATE_RATE_MS  10000
 #define MP_ACTOR_SYNC_UPDATE_RATE_MS 30
 
@@ -51,6 +53,7 @@ typedef enum MpPacketType
     MPT_S_ACTORS_SYNC,
     MPT_C_SHOOT,
     MPT_S_SHOOT,
+    MPT_S_PLAYER_LEFT,
 } MpPacketType;
 
 typedef struct MpCPacketConnectionRequest
@@ -110,5 +113,26 @@ typedef struct MpSPacketShoot
     float x;
     float y;
 } MpSPacketShoot;
+
+typedef struct MpSPacketPlayerLeft
+{
+    uint8_t player_id;
+} MpSPacketPlayerLeft;
+
+/**
+ * @brief Checks that a received packet is well-formed: its length matches the
+ *        packet type, counts and lengths are within protocol limits, and all
+ *        strings are NUL-terminated.
+ *
+ * Player ids are not checked here because their valid range depends on the
+ * server configuration.
+ *
+ * @param type Packet type (MpPacketType).
+ * @param data Packet payload.
+ * @param len  Payload length in bytes.
+ *
+ * @return true if the packet can be safely interpreted as \p type.
+ */
+bool mp_packet_is_valid(uint8_t type, const void* data, int len);
 
 #endif /* MULTIPLAYER_PROTOCOL */
